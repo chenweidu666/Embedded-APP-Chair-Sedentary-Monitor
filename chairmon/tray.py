@@ -86,6 +86,10 @@ class TrayApp(QObject):
         if getattr(args, "mount", None):
             self.app_cfg.mount = args.mount
 
+        # 先判断后台服务是否在跑：在跑就只做显示（不抢 BLE 链路）
+        self._observer_mode = self._service_running()
+        self.thread: Optional[MonitorThread] = None
+
         self.tray = QSystemTrayIcon(make_icon(COLORS[STATE_UNKNOWN]))
         self.tray.setToolTip("椅子久坐检测：启动中…")
         menu = QMenu()
@@ -103,10 +107,14 @@ class TrayApp(QObject):
         self.act_pause.triggered.connect(self._pause)
         menu.addAction(self.act_pause)
         self.act_reset = QAction("久坐计时清零", menu)
-        self.act_reset.triggered.connect(lambda: self.thread.call(self.thread.monitor.reset_sedentary))
+        self.act_reset.triggered.connect(self._reset_sedentary)
         menu.addAction(self.act_reset)
         self.act_mark = QAction("把当前姿态记为「空椅」", menu)
-        self.act_mark.triggered.connect(lambda: self.thread.call(self.thread.monitor.mark_empty_now))
+        self.act_mark.triggered.connect(self._mark_empty)
+        if self._observer_mode:
+            for act in (self.act_pause, self.act_reset, self.act_mark):
+                act.setEnabled(False)
+                act.setToolTip("由后台服务负责；请用 systemctl --user restart chair-monitor 操作")
         menu.addAction(self.act_mark)
         menu.addSeparator()
         act_quit = QAction("退出", menu)
@@ -116,20 +124,45 @@ class TrayApp(QObject):
         self.tray.setContextMenu(menu)
         self.tray.show()
 
-        self.thread = MonitorThread(self.app_cfg)
-        self.thread.on_status_signal = self.statusSignal
-        self.thread.on_log_signal = self.logSignal
-        # 后台线程直接发 Qt 信号（跨线程自动排队）
-        self.thread.monitor.on_status = lambda st: self.statusSignal.emit(st)
-        self.thread.monitor.on_log = lambda msg: self.logSignal.emit(msg)
-        self.thread.start()
-
-        self.statusSignal.connect(self._on_status)
+        self.thread: Optional[MonitorThread] = None
+        if self._observer_mode:
+            # 后台服务正在跑（它持有 BLE 链路）→ 托盘只读状态文件
+            self.statusSignal.connect(self._on_status)
+        else:
+            self.thread = MonitorThread(self.app_cfg)
+            self.thread.monitor.on_status = lambda st: self.statusSignal.emit(st)
+            self.thread.monitor.on_log = lambda msg: self.logSignal.emit(msg)
+            self.thread.start()
+            self.statusSignal.connect(self._on_status)
         self.logSignal.connect(lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True))
+
         self.paused_until = 0.0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._refresh_actions)
         self.timer.start(1000)
+        if self._observer_mode:
+            self._log("检测到后台服务 chair-monitor.service 正在运行：托盘只做显示，不再占用蓝牙")
+
+    def _service_running(self) -> bool:
+        import subprocess
+
+        try:
+            out = subprocess.run(["systemctl", "--user", "is-active", "chair-monitor.service"],
+                                 capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return out == "active"
+
+    def _refresh_from_file(self) -> None:
+        """观察模式：从状态文件刷新界面。"""
+        from . import statusfile
+
+        data = statusfile.read(max_age=10)
+        if data:
+            st = Status(**{k: v for k, v in data.items() if not k.startswith("_")})
+            self._on_status(st)
+        else:
+            self.act_status.setText("状态：等待后台服务…（刚启动需 ~20 s 学习基线）")
 
     # ---------------------------------------------------------------- 槽
     def _on_status(self, status: Status) -> None:
@@ -156,7 +189,21 @@ class TrayApp(QObject):
         self.app_cfg.notify = False
         self._log("已暂停提醒 30 分钟")
 
+    def _reset_sedentary(self) -> None:
+        if self.thread is not None:
+            self.thread.call(self.thread.monitor.reset_sedentary)
+        else:
+            self._log("请在后台服务里操作：systemctl --user restart chair-monitor")
+
+    def _mark_empty(self) -> None:
+        if self.thread is not None:
+            self.thread.call(self.thread.monitor.mark_empty_now)
+        else:
+            self._log("请用命令行重建基线：chair-monitor mark-empty")
+
     def _refresh_actions(self) -> None:
+        if self._observer_mode:
+            self._refresh_from_file()
         if self.paused_until and time.time() > self.paused_until:
             self.paused_until = 0.0
             self.app_cfg.notify = True

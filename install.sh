@@ -20,7 +20,9 @@ die() { echo "错误：$*" >&2; exit 1; }
 if [[ "${1:-}" == "--uninstall" ]]; then
     systemctl --user disable --now "$APP.service" 2>/dev/null || true
     rm -f "$UNIT_DIR/$APP.service" "$AUTOSTART_DIR/$APP-tray.desktop" "$BIN_DIR/$APP"
+    rm -f "$HOME/.local/share/applications/$APP.desktop" "$HOME/.local/share/applications/$APP-status.desktop"
     systemctl --user daemon-reload 2>/dev/null || true
+    update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
     echo "已卸载（配置与历史记录保留在 ~/.config/chair-monitor/）"
     exit 0
 fi
@@ -109,7 +111,51 @@ ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
 if [[ -f "$REPO/packaging/$ICON_NAME.svg" ]]; then
     mkdir -p "$ICON_DIR"
     cp "$REPO/packaging/$ICON_NAME.svg" "$ICON_DIR/$ICON_NAME.svg"
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && \
+        gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 fi
+
+# ---------- 注册到应用菜单 / 程序坞 ----------
+APP_DIR="$HOME/.local/share/applications"
+mkdir -p "$APP_DIR"
+cat > "$APP_DIR/$APP.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=椅子久坐检测
+Name[en]=Chair Sedentary Monitor
+Comment=Bugle 姿态传感器判断椅子上有没有人：久坐提醒 + 电量显示
+Comment[en]=Sitting/occupancy monitor with a BLE IMU: reminders and battery
+Exec=$BIN_DIR/$APP tray
+TryExec=$BIN_DIR/$APP
+Icon=$ICON_NAME
+Terminal=false
+StartupNotify=true
+Categories=Utility;
+Keywords=久坐;提醒;椅子;坐姿;姿态;IMU;sedentary;chair;occupancy;BLE;
+EOF
+cat > "$APP_DIR/$APP-status.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=椅子久坐检测（状态窗口）
+Name[en]=Chair Sedentary Monitor (Status)
+Comment=终端里实时显示：有人/无人、已坐时长、下次提醒、电量
+Exec=$BIN_DIR/$APP watch
+TryExec=$BIN_DIR/$APP
+Icon=$ICON_NAME
+Terminal=true
+Categories=Utility;
+Keywords=久坐;状态;chair;sedentary;status;
+EOF
+chmod 644 "$APP_DIR/$APP.desktop" "$APP_DIR/$APP-status.desktop"
+update-desktop-database "$APP_DIR" 2>/dev/null || true
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$APP_DIR/$APP.desktop" "$APP_DIR/$APP-status.desktop" \
+        && echo "菜单条目校验通过"
+fi
+echo "已注册到应用菜单：$APP_DIR/$APP.desktop（托盘）+ $APP-status.desktop（状态窗口）"
+
 
 cat <<'TIP'
 

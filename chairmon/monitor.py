@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from . import notifier
+from . import statusfile
 from .config import AppConfig
 from .model import STATE_EMPTY, STATE_OCCUPIED, STATE_UNKNOWN, config_for
 from .occupancy import OccupancyDetector
@@ -44,6 +45,11 @@ class Status:
         nxt = f"{self.next_reminder_min:.1f} min" if self.next_reminder_min else "—"
         return (f"{state_cn}  已坐 {self.sitting_minutes:.1f} min（下次提醒 {nxt}）"
                 f"  电量 {battery}  倾角 {self.tilt_deg:.1f}°  呼吸 {self.breath_hz:.2f}Hz")
+
+    def to_dict(self) -> dict:
+        d = dict(self.__dict__)
+        d["state_cn"] = {STATE_OCCUPIED: "有人", STATE_EMPTY: "无人", STATE_UNKNOWN: "未知"}[self.state]
+        return d
 
 
 class ChairMonitor:
@@ -99,6 +105,8 @@ class ChairMonitor:
         self.status.breath_hz = f.breath_hz
         self.status.breath_amp = f.breath_amp
         self.status.motion_rms = f.motion_rms
+        # 把状态写到运行时文件：托盘 / CLI 读它显示，避免多进程抢同一个 BLE 链路
+        statusfile.write(self.status.to_dict())
         if self.on_status:
             self.on_status(self.status)
 
@@ -168,6 +176,7 @@ class ChairMonitor:
         self.status.connected = False
         if not manual:
             self._log("BLE 掉线（会自动重连）")
+        self._sync_status()
 
     async def _serve(self) -> None:
         """周期任务：心跳/久坐计时/电量轮询，直到连接断开。"""

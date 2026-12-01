@@ -199,6 +199,67 @@ def cmd_mark_empty(args) -> int:
     return 0
 
 
+def _service_active() -> bool:
+    import subprocess
+
+    try:
+        out = subprocess.run(["systemctl", "--user", "is-active", "chair-monitor.service"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out == "active"
+
+
+def cmd_watch(args) -> int:
+    """终端实时状态：读后台服务写的状态文件；服务没跑时才自己连一次。
+
+    注意：后台服务持有 BLE 链路时**绝不能**再自己连（BLE 外设是独占的，
+    会互相抢连接），所以这里先看服务状态再决定。
+    """
+    import threading
+    import time as _time
+
+    from . import statusfile
+
+    own_monitor = None
+    if _service_active():
+        print("后台服务 chair-monitor.service 正在运行：本机只做显示（不占用蓝牙）", flush=True)
+    elif statusfile.read(max_age=5) is not None:
+        print("检测到新写的状态文件，直接读取", flush=True)
+    else:
+        print("后台服务未运行，改为本进程直接连接传感器…", flush=True)
+        app = AppConfig.load()
+        if args.addr:
+            app.address = args.addr
+        if args.mount:
+            app.mount = args.mount
+        own_monitor = ChairMonitor(app)
+        threading.Thread(target=lambda: asyncio.run(own_monitor.run()), daemon=True).start()
+
+    try:
+        while True:
+            data = statusfile.read(max_age=5)
+            if data:
+                source = "后台服务" if own_monitor is None else "本进程"
+                nxt = data.get("next_reminder_min")
+                line = (f"{data.get('state_cn', '?'):4s} | 已坐 {data.get('sitting_minutes', 0):6.1f} min"
+                        f" | 下次提醒 {nxt:6.1f} min" if nxt else
+                        f"{data.get('state_cn', '?'):4s} | 已坐 {data.get('sitting_minutes', 0):6.1f} min"
+                        f" | 下次提醒    —  ")
+                bat = data.get("battery_percent")
+                line += (f" | 电量 {bat:3d}%" if bat is not None else " | 电量  — ")
+                line += (f" | 倾角 {data.get('tilt_deg', 0):5.1f}°"
+                         f" | 呼吸 {data.get('breath_hz', 0):4.2f} Hz"
+                         f" | 运动 {data.get('motion_rms', 0):.4f} g | {source}")
+                print("\r" + line, end="", flush=True)
+            else:
+                print("\r等待状态（服务刚启动时需要 ~20 s 自学习基线）…", end="", flush=True)
+            _time.sleep(1.0)
+    except KeyboardInterrupt:
+        print()
+        return 0
+
+
 def cmd_tray(args) -> int:
     from .tray import run_tray
     return run_tray(args)
@@ -218,6 +279,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p = common(sub.add_parser("tray", help="系统托盘界面"))
     p.set_defaults(func=cmd_tray)
+
+    p = common(sub.add_parser("watch", help="终端实时状态（读后台服务的状态文件）"))
+    p.set_defaults(func=cmd_watch)
 
     p = sub.add_parser("sim", help="合成数据演示（无需硬件）")
     p.add_argument("--mount", choices=["backrest", "seat"], default="backrest")
